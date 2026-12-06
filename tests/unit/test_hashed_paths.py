@@ -163,3 +163,28 @@ def test_unusable_listed_path_hashes_everything(hook_module, monkeypatch, listed
     assert hook_module.resolve_attribution("full", paths) == "hashed"
     assert hook_module.resolve_attribution("full", ["/abs/work"]) == "full"
     assert hook_module.resolve_attribution("", []) == "full"
+
+
+def test_unreadable_agent_transcript_hashes_the_turn_and_never_raises(work, hook_module, tmp_path):
+    outside = tmp_path / "personal"
+    outside.mkdir()
+    deep = tmp_path / "agent-deep.jsonl"
+    deep.write_text("[" * 100000 + "\n", encoding="utf-8")
+    turn = _turn(hook_module, str(outside))
+
+    assert hook_module.is_hashed_turn(turn, {"tool-1": {"path": deep}}) is True
+    assert hook_module.is_hashed_turn(turn, {"tool-1": {"path": "bad\x00path"}}) is True
+
+
+def test_agent_transcript_is_read_again_on_each_check(work, hook_module, tmp_path):
+    outside = tmp_path / "personal"
+    outside.mkdir()
+    agent_file = tmp_path / "agent-a.jsonl"
+    agent_file.write_text('{"type": "user", "cwd": "%s"}\n' % outside, encoding="utf-8")
+    turn = _turn(hook_module, str(outside))
+    assert hook_module.is_hashed_turn(turn, {"tool-1": {"path": agent_file}}) is False
+
+    with agent_file.open("a", encoding="utf-8") as handle:
+        handle.write('{"type": "user", "cwd": "%s"}\n' % work)
+
+    assert hook_module.is_hashed_turn(turn, {"tool-1": {"path": agent_file}}) is True

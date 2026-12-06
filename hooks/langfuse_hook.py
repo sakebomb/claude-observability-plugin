@@ -231,20 +231,17 @@ def is_hashed_cwd(cwd: Any) -> bool:
         for location in locations for form in _comparable_paths(location) for parent in listed
     )
 
-_TRANSCRIPT_CWDS_CACHE: Dict[str, frozenset] = {}
-
 def _row_cwds(rows: Any) -> set:
     return {
         row.get("cwd") for row in rows
         if isinstance(row, dict) and isinstance(row.get("cwd"), str) and row.get("cwd")
     }
 
-def _transcript_cwds(path: Any) -> frozenset:
-    """Working directories named in an agent transcript; unreadable lines are skipped."""
-    key = str(path)
-    cached = _TRANSCRIPT_CWDS_CACHE.get(key)
-    if cached is not None:
-        return cached
+def _transcript_cwds(path: Any) -> set:
+    """Working directories named in an agent transcript; malformed lines are skipped.
+
+    Read on every call: an agent still running appends rows between firings.
+    """
     rows: List[Any] = []
     try:
         with open(path, encoding="utf-8", errors="replace") as handle:
@@ -255,9 +252,7 @@ def _transcript_cwds(path: Any) -> frozenset:
                     continue
     except OSError:
         pass
-    found = frozenset(_row_cwds(rows))
-    _TRANSCRIPT_CWDS_CACHE[key] = found
-    return found
+    return _row_cwds(rows)
 
 def is_hashed_turn(turn: Any,
                    subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
@@ -273,6 +268,19 @@ def is_hashed_turn(turn: Any,
         return True
     if not HASHED_PATHS:
         return False
+    try:
+        return _turn_touches_hashed_path(
+            turn, subagent_transcripts_by_tool_use_id, workflow_agent_transcripts_by_run_id
+        )
+    except Exception as e:
+        # A transcript this check cannot read must not drop the turn or widen
+        # its export: the turn ships hashed.
+        debug(f"hashed-path check failed ({type(e).__name__}); using hashed attribution")
+        return True
+
+def _turn_touches_hashed_path(turn: Any,
+                              subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]],
+                              workflow_agent_transcripts_by_run_id: Any) -> bool:
     cwds = _row_cwds([turn.user_msg, *turn.assistant_msgs, *turn.rows])
     if not cwds:
         return True
