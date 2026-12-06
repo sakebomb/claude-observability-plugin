@@ -3043,6 +3043,32 @@ def get_turn_end_timestamp(turn: Turn) -> Optional[datetime]:
             candidate_end_timestamps.append(timestamp)
     return max(candidate_end_timestamps) if candidate_end_timestamps else None
 
+def get_repo_name(cwd: str) -> Optional[str]:
+    """Name of the git repository that contains cwd, or None.
+
+    A linked worktree resolves to its main repository, so every worktree of
+    one repository reports the same name. Reads the filesystem only; a
+    directory that no longer exists yields None.
+    """
+    try:
+        start = Path(cwd)
+        for candidate in (start, *start.parents):
+            git_entry = candidate / ".git"
+            if git_entry.is_dir():
+                return candidate.name
+            if git_entry.is_file():
+                pointer = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+                if pointer.startswith("gitdir:"):
+                    parts = Path(pointer[len("gitdir:"):].strip()).parts
+                    if ".git" in parts:
+                        git_index = parts.index(".git")
+                        if git_index > 0 and parts[git_index + 1:git_index + 2] == ("worktrees",):
+                            return parts[git_index - 1]
+                return candidate.name
+    except OSError:
+        return None
+    return None
+
 def build_trace_metadata(
     session_id: str,
     turn_num: int,
@@ -3066,6 +3092,9 @@ def build_trace_metadata(
             trace_metadata[dst_key] = value
             if src_key == "cwd":
                 trace_metadata["project"] = Path(value).name
+                repo_name = get_repo_name(value)
+                if repo_name:
+                    trace_metadata["repo"] = repo_name
     return trace_metadata
 
 def is_valid_span_id_hex(span_id: Any) -> bool:
