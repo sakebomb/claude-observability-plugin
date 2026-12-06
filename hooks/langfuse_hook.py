@@ -57,7 +57,7 @@ def parse_hashed_paths(raw: str) -> List[str]:
     for part in raw.replace("\n", os.pathsep).split(os.pathsep):
         part = part.strip()
         if part:
-            paths.append(os.path.normpath(os.path.expanduser(part)))
+            paths.append(os.path.normpath(os.path.expanduser(os.path.expandvars(part))))
     return paths
 
 # hashed: export token usage, model and a salted project hash only. No path,
@@ -187,20 +187,46 @@ HASHED_METADATA_KEYS = frozenset({
 HASHED_GENERATION_NAMES = frozenset({"LLM Call", "Subagent LLM Call"})
 HASHED_TAG = "attribution:hashed"
 
+def _comparable_path(path: str) -> str:
+    """Resolve symlinks, and fold case where the filesystem usually ignores it."""
+    resolved = os.path.realpath(path)
+    return resolved.lower() if sys.platform in ("darwin", "win32") else resolved
+
+def _is_under(path: str, parent: str) -> bool:
+    return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
+
 def is_hashed_cwd(cwd: Any) -> bool:
     """Whether a session in this directory gets hashed attribution.
 
-    With listed paths configured, a session whose directory is unknown is
-    hashed too: the listed paths exist to keep names in, so doubt keeps them in.
+    The listed paths exist to keep names in, so doubt keeps them in: an
+    unknown or relative directory is hashed. A directory also matches through
+    its repository, so a worktree kept elsewhere follows the repository it
+    belongs to, and through symlinks on either side.
     """
     if ATTRIBUTION != "full":
         return True
     if not HASHED_PATHS:
         return False
-    if not isinstance(cwd, str) or not cwd:
+    if not isinstance(cwd, str) or not cwd or not os.path.isabs(cwd):
         return True
-    normalized = os.path.normpath(cwd)
-    return any(normalized == path or normalized.startswith(path + os.sep) for path in HASHED_PATHS)
+    locations = [cwd]
+    repo_root = get_repo_root(cwd)
+    if repo_root is not None:
+        locations.append(str(repo_root))
+    listed = [_comparable_path(path) for path in HASHED_PATHS]
+    return any(_is_under(_comparable_path(location), parent) for location in locations for parent in listed)
+
+def is_hashed_turn(turn: Any) -> bool:
+    """Hashed when any row of the turn was in a hashed directory.
+
+    A turn can start elsewhere and move into a listed directory; its later
+    tool calls then belong to that directory.
+    """
+    rows = [turn.user_msg, *turn.assistant_msgs, *turn.rows]
+    cwds = {row.get("cwd") for row in rows if isinstance(row, dict) and isinstance(row.get("cwd"), str) and row.get("cwd")}
+    if not cwds:
+        return is_hashed_cwd(None)
+    return any(is_hashed_cwd(cwd) for cwd in cwds)
 
 def get_hash_salt() -> str:
     """The salt for project hashes: CC_LANGFUSE_HASH_SALT, else a per-host file.
@@ -3203,31 +3229,43 @@ def get_turn_end_timestamp(turn: Turn) -> Optional[datetime]:
             candidate_end_timestamps.append(timestamp)
     return max(candidate_end_timestamps) if candidate_end_timestamps else None
 
-def get_repo_name(cwd: str) -> Optional[str]:
-    """Name of the git repository that contains cwd, or None.
+GIT_POINTER_MAX_CHARS = 4096
+
+def get_repo_root(cwd: str) -> Optional[Path]:
+    """Directory of the git repository that contains cwd, or None.
 
     A linked worktree resolves to its main repository, so every worktree of
-    one repository reports the same name. Reads the filesystem only; a
-    directory that no longer exists yields None.
+    one repository reports the same root. Reads the filesystem only and never
+    opens the path a worktree pointer names; a directory that no longer
+    exists yields None.
     """
     try:
         start = Path(cwd)
         for candidate in (start, *start.parents):
             git_entry = candidate / ".git"
             if git_entry.is_dir():
-                return candidate.name
+                return candidate
             if git_entry.is_file():
-                pointer = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+                with open(git_entry, encoding="utf-8", errors="replace") as handle:
+                    pointer = handle.read(GIT_POINTER_MAX_CHARS).strip()
                 if pointer.startswith("gitdir:"):
-                    parts = Path(pointer[len("gitdir:"):].strip()).parts
+                    git_dir = Path(pointer[len("gitdir:"):].strip())
+                    if not git_dir.is_absolute():
+                        git_dir = Path(os.path.normpath(candidate / git_dir))
+                    parts = git_dir.parts
                     if ".git" in parts:
                         git_index = parts.index(".git")
                         if git_index > 0 and parts[git_index + 1:git_index + 2] == ("worktrees",):
-                            return parts[git_index - 1]
-                return candidate.name
-    except OSError:
+                            return Path(*parts[:git_index])
+                return candidate
+    except (OSError, ValueError):
         return None
     return None
+
+def get_repo_name(cwd: str) -> Optional[str]:
+    """Name of the git repository that contains cwd, or None."""
+    repo_root = get_repo_root(cwd)
+    return repo_root.name if repo_root is not None and repo_root.name else None
 
 def build_trace_metadata(
     session_id: str,
@@ -3407,7 +3445,7 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
     turn_has_unresolved_async_activity).
     """
     global _HASHED_TURN_ACTIVE
-    _HASHED_TURN_ACTIVE = is_hashed_cwd(turn.user_msg.get("cwd"))
+    _HASHED_TURN_ACTIVE = is_hashed_turn(turn)
     try:
         return _emit_turn(
             langfuse, session_id, turn_num, turn, transcript_path, user_id,
@@ -3436,7 +3474,8 @@ def _emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
     if parent_context is None:
         attribute_propagation = propagate_attributes(
             session_id=session_id,
-            user_id=user_id,
+            # A user id names a person; hashed turns carry no names.
+            user_id=None if _HASHED_TURN_ACTIVE else user_id,
             trace_name=TRACE_NAME,
             tags=get_trace_tags(turn, subagent_transcripts_by_tool_use_id),
         )
