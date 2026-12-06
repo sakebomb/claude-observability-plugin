@@ -55,6 +55,12 @@
       "description": "Include the injected skill instruction text in the Skill tool span output",
       "default": false
     },
+    "CC_LANGFUSE_CAPTURE_CONTENT": {
+      "type": "boolean",
+      "title": "Capture content",
+      "description": "Send prompts, replies, thinking, tool inputs and tool outputs. Set to false to send token usage, timing, model and attribution only.",
+      "default": true
+    },
     "CC_LANGFUSE_CAPTURE_IMAGES": {
       "type": "boolean",
       "title": "Capture images",

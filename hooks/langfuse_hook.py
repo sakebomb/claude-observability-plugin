@@ -40,6 +40,9 @@ DEBUG = _opt("CC_LANGFUSE_DEBUG").lower() == "true"
 SKILL_TAGS = (_opt("CC_LANGFUSE_SKILL_TAGS") or "true").lower() == "true"
 CAPTURE_SKILL_CONTENT = _opt("CC_LANGFUSE_CAPTURE_SKILL_CONTENT").lower() == "true"
 CAPTURE_IMAGES = (_opt("CC_LANGFUSE_CAPTURE_IMAGES") or "true").lower() == "true"
+# Off: export usage, timing and attribution only. No prompt, reply, thinking,
+# tool input or tool output text leaves the machine.
+CAPTURE_CONTENT = (_opt("CC_LANGFUSE_CAPTURE_CONTENT") or "true").lower() == "true"
 OPERATOR_TAGS_VAR = "CC_LANGFUSE_TRACE_TAGS"
 try:
     MAX_CHARS = int(_opt("CC_LANGFUSE_MAX_CHARS") or "20000")
@@ -1923,6 +1926,36 @@ def _start_root_otel_span(langfuse: Langfuse, name: str, start_ns: Optional[int]
                 debug(f"start_span with forced trace id {forced_trace_id!r} failed: {e}")
     return langfuse._otel_tracer.start_span(name=name, start_time=start_ns)
 
+# Metadata keys whose values are model- or user-written text.
+CONTENT_METADATA_KEYS = frozenset({"description", "subagent_description", "workflow_agent_result"})
+CONTENT_OFF_STATUS_MESSAGE = "content capture is off"
+
+def _without_content_metadata(value: Any) -> Any:
+    """Copy metadata without text fields or the content hashes kept beside lengths."""
+    if isinstance(value, dict):
+        return {
+            key: _without_content_metadata(item)
+            for key, item in value.items()
+            if key not in CONTENT_METADATA_KEYS and key != "sha256"
+        }
+    if isinstance(value, list):
+        return [_without_content_metadata(item) for item in value]
+    return value
+
+def strip_observation_content(obs_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Return observation fields with every text payload removed.
+
+    Every observation is created by _start_backdated, so applying this there
+    covers them all. Error text is tool output or an API message, so it is
+    replaced and the level is kept.
+    """
+    kept = {key: value for key, value in obs_kwargs.items() if key not in ("input", "output")}
+    if "status_message" in kept:
+        kept["status_message"] = CONTENT_OFF_STATUS_MESSAGE
+    if "metadata" in kept:
+        kept["metadata"] = _without_content_metadata(kept["metadata"])
+    return kept
+
 def _start_backdated(langfuse: Langfuse, *, name: str, as_type: str,
                      start_time: Optional[datetime],
                      parent_otel_span: Any = None,
@@ -1951,6 +1984,8 @@ def _start_backdated(langfuse: Langfuse, *, name: str, as_type: str,
             f"_create_observation_from_otel_span. This hook targets SDK 4.x; "
             f"pin with `pip install \"langfuse>=4.7,<5\"` or update the hook script."
         )
+    if not CAPTURE_CONTENT:
+        obs_kwargs = strip_observation_content(obs_kwargs)
     start_ns = to_otel_nanoseconds(start_time)
     if parent_otel_span is not None:
         with otel_trace_api.use_span(parent_otel_span, end_on_exit=False):
@@ -2409,7 +2444,8 @@ def emit_single_tool_observation(
             metadata=tool_metadata,
             **get_status_kwargs(tool_result.status),
         )
-        tool_span.update(output=tool_output)
+        if CAPTURE_CONTENT:
+            tool_span.update(output=tool_output)
 
     subagent_end_timestamp = None
     if subagent:
@@ -2931,7 +2967,10 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
 
     description = subagent.get("description")
     if span_name is None:
-        span_name = f"Subagent: {description}" if isinstance(description, str) and description else "Subagent"
+        # The description is model-written text, so it stays out of the name
+        # when content capture is off; agent_type still identifies the agent.
+        has_description = CAPTURE_CONTENT and isinstance(description, str) and description
+        span_name = f"Subagent: {description}" if has_description else "Subagent"
     subagent_metadata: Dict[str, Any] = {
         "agent_type": subagent.get("agent_type"),
         "description": description,
@@ -2972,7 +3011,8 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
         if latest_turn_timestamp is not None:
             previous_start_timestamp = latest_turn_timestamp
 
-    subagent_span.update(output={"role": "assistant", "content": subagent_output_text})
+    if CAPTURE_CONTENT:
+        subagent_span.update(output={"role": "assistant", "content": subagent_output_text})
     subagent_span.end(
         end_time=to_otel_nanoseconds(
             _get_latest_timestamp(latest_end_timestamp, subagent_start_timestamp)
@@ -3043,6 +3083,32 @@ def get_turn_end_timestamp(turn: Turn) -> Optional[datetime]:
             candidate_end_timestamps.append(timestamp)
     return max(candidate_end_timestamps) if candidate_end_timestamps else None
 
+def get_repo_name(cwd: str) -> Optional[str]:
+    """Name of the git repository that contains cwd, or None.
+
+    A linked worktree resolves to its main repository, so every worktree of
+    one repository reports the same name. Reads the filesystem only; a
+    directory that no longer exists yields None.
+    """
+    try:
+        start = Path(cwd)
+        for candidate in (start, *start.parents):
+            git_entry = candidate / ".git"
+            if git_entry.is_dir():
+                return candidate.name
+            if git_entry.is_file():
+                pointer = git_entry.read_text(encoding="utf-8", errors="replace").strip()
+                if pointer.startswith("gitdir:"):
+                    parts = Path(pointer[len("gitdir:"):].strip()).parts
+                    if ".git" in parts:
+                        git_index = parts.index(".git")
+                        if git_index > 0 and parts[git_index + 1:git_index + 2] == ("worktrees",):
+                            return parts[git_index - 1]
+                return candidate.name
+    except OSError:
+        return None
+    return None
+
 def build_trace_metadata(
     session_id: str,
     turn_num: int,
@@ -3066,6 +3132,9 @@ def build_trace_metadata(
             trace_metadata[dst_key] = value
             if src_key == "cwd":
                 trace_metadata["project"] = Path(value).name
+                repo_name = get_repo_name(value)
+                if repo_name:
+                    trace_metadata["repo"] = repo_name
     return trace_metadata
 
 def is_valid_span_id_hex(span_id: Any) -> bool:
@@ -3266,7 +3335,8 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
         if trace_span is not None:
             # The root exports exactly once: end time and output are the
             # values known now, and stay — exported fields are immutable.
-            trace_span.update(output=build_turn_output_payload(turn))
+            if CAPTURE_CONTENT:
+                trace_span.update(output=build_turn_output_payload(turn))
             trace_span.end(
                 end_time=to_otel_nanoseconds(get_root_span_end_time(turn, obs_end_ts))
             )
