@@ -23,6 +23,8 @@ FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "transcripts"
 os.environ.pop("CC_LANGFUSE_STATE_DIR", None)
 os.environ.pop("CLAUDE_PLUGIN_OPTION_CC_LANGFUSE_STATE_DIR", None)
 os.environ.pop("CC_LANGFUSE_CAPTURE_IMAGES", None)
+os.environ.pop("CC_LANGFUSE_CAPTURE_CONTENT", None)
+os.environ.pop("CLAUDE_PLUGIN_OPTION_CC_LANGFUSE_CAPTURE_CONTENT", None)
 os.environ.pop("CLAUDE_PLUGIN_OPTION_CC_LANGFUSE_CAPTURE_IMAGES", None)
 
 # Mirrors OTel's active-span context: the stubbed use_span pushes the parent
