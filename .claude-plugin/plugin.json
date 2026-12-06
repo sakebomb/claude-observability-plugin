@@ -61,6 +61,22 @@
       "description": "Send prompts, replies, thinking, tool inputs and tool outputs. Set to false to send token usage, timing, model and attribution only.",
       "default": true
     },
+    "CC_LANGFUSE_ATTRIBUTION": {
+      "type": "string",
+      "title": "Attribution",
+      "description": "full (default) sends the working directory, repository and branch. hashed sends token usage, model and a salted project hash only: no path, branch, repository, tool, skill or agent name, and no content.",
+      "default": "full"
+    },
+    "CC_LANGFUSE_HASHED_PATHS": {
+      "type": "string",
+      "title": "Hashed paths",
+      "description": "Optional. Directories, separated by the path separator, whose sessions always use hashed attribution."
+    },
+    "CC_LANGFUSE_HASH_SALT": {
+      "type": "string",
+      "title": "Hash salt",
+      "description": "Optional. Salt for the project hash. Set the same value on several hosts to give one project one hash. Left empty, each host keeps its own in the state directory."
+    },
     "CC_LANGFUSE_CAPTURE_IMAGES": {
       "type": "boolean",
       "title": "Capture images",

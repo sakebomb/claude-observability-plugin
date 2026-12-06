@@ -43,6 +43,28 @@ CAPTURE_IMAGES = (_opt("CC_LANGFUSE_CAPTURE_IMAGES") or "true").lower() == "true
 # Off: export usage, timing and attribution only. No prompt, reply, thinking,
 # tool input or tool output text leaves the machine.
 CAPTURE_CONTENT = (_opt("CC_LANGFUSE_CAPTURE_CONTENT") or "true").lower() == "true"
+
+def parse_attribution(raw: str) -> str:
+    """'full' only when asked for by name or left unset; anything else is hashed.
+
+    A typo must not widen what is exported, so an unknown value fails closed.
+    """
+    return "full" if raw.strip().lower() in ("", "full") else "hashed"
+
+def parse_hashed_paths(raw: str) -> List[str]:
+    """Directories whose sessions get hashed attribution, split on os.pathsep or newlines."""
+    paths: List[str] = []
+    for part in raw.replace("\n", os.pathsep).split(os.pathsep):
+        part = part.strip()
+        if part:
+            paths.append(os.path.normpath(os.path.expanduser(part)))
+    return paths
+
+# hashed: export token usage, model and a salted project hash only. No path,
+# branch, repository, tool, skill or agent name, and no content.
+ATTRIBUTION = parse_attribution(_opt("CC_LANGFUSE_ATTRIBUTION"))
+HASHED_PATHS = parse_hashed_paths(_opt("CC_LANGFUSE_HASHED_PATHS"))
+HASH_SALT = _opt("CC_LANGFUSE_HASH_SALT")
 OPERATOR_TAGS_VAR = "CC_LANGFUSE_TRACE_TAGS"
 try:
     MAX_CHARS = int(_opt("CC_LANGFUSE_MAX_CHARS") or "20000")
@@ -151,6 +173,98 @@ def _resolve_state_dir() -> Tuple[Path, str]:
     return candidate, ""
 
 STATE_DIR, _STATE_DIR_WARNING = _resolve_state_dir()
+
+# ---- Hashed attribution ----
+# Set for the duration of one emit_turn call. The hook is single-threaded per
+# process, and every observation of a turn is created inside that call.
+_HASHED_TURN_ACTIVE = False
+
+HASHED_OBSERVATION_FIELDS = frozenset({"model", "usage_details", "cost_details", "level", "status_message", "metadata"})
+HASHED_METADATA_KEYS = frozenset({
+    "source", "session_id", "turn_number", "assistant_message_count", "assistant_index",
+    "tool_count", "speed", "project_hash", "parent_trace_id", "parent_span_id",
+})
+HASHED_GENERATION_NAMES = frozenset({"LLM Call", "Subagent LLM Call"})
+HASHED_TAG = "attribution:hashed"
+
+def is_hashed_cwd(cwd: Any) -> bool:
+    """Whether a session in this directory gets hashed attribution.
+
+    With listed paths configured, a session whose directory is unknown is
+    hashed too: the listed paths exist to keep names in, so doubt keeps them in.
+    """
+    if ATTRIBUTION != "full":
+        return True
+    if not HASHED_PATHS:
+        return False
+    if not isinstance(cwd, str) or not cwd:
+        return True
+    normalized = os.path.normpath(cwd)
+    return any(normalized == path or normalized.startswith(path + os.sep) for path in HASHED_PATHS)
+
+def get_hash_salt() -> str:
+    """The salt for project hashes: CC_LANGFUSE_HASH_SALT, else a per-host file.
+
+    Without a salt a hash of a guessable repository name is reversible by
+    guessing. The file is created once with owner-only access. If it cannot be
+    kept, a per-process salt is used: the hash is then unstable, never weaker.
+    """
+    global HASH_SALT
+    if HASH_SALT:
+        return HASH_SALT
+    salt_file = STATE_DIR / "attribution_salt"
+    try:
+        HASH_SALT = salt_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        HASH_SALT = ""
+    if not HASH_SALT:
+        HASH_SALT = base64.b16encode(os.urandom(16)).decode("ascii").lower()
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            descriptor = os.open(salt_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                handle.write(HASH_SALT)
+        except OSError:
+            pass
+    return HASH_SALT
+
+def get_project_hash(cwd: Any) -> str:
+    """Salted hash of the repository name (or the directory name outside git)."""
+    name = ""
+    if isinstance(cwd, str) and cwd:
+        name = get_repo_name(cwd) or Path(cwd).name
+    digest = hashlib.sha256(f"{get_hash_salt()}\0{name}".encode("utf-8")).hexdigest()
+    return digest[:16]
+
+def hashed_observation_name(name: str, as_type: str) -> str:
+    """A fixed name per observation kind: real names carry tools, agents and workflows."""
+    if as_type == "tool":
+        return "Tool"
+    if as_type == "generation":
+        return name if name in HASHED_GENERATION_NAMES else "LLM Call"
+    if name == "Conversational Turn":
+        return name
+    if name.startswith("Workflow agent"):
+        return "Workflow agent"
+    return "Subagent"
+
+def hashed_observation_fields(obs_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep the allowlisted fields only, and allowlisted scalar metadata within them."""
+    kept = {key: value for key, value in obs_kwargs.items() if key in HASHED_OBSERVATION_FIELDS}
+    if "status_message" in kept:
+        kept["status_message"] = CONTENT_OFF_STATUS_MESSAGE
+    metadata = kept.get("metadata")
+    if isinstance(metadata, dict):
+        kept["metadata"] = {
+            key: value for key, value in metadata.items()
+            if key in HASHED_METADATA_KEYS and not isinstance(value, (dict, list))
+        }
+    elif "metadata" in kept:
+        del kept["metadata"]
+    return kept
+
+def content_capture_on() -> bool:
+    return CAPTURE_CONTENT and not _HASHED_TURN_ACTIVE
 LOG_FILE = STATE_DIR / "langfuse_hook.log"
 STATE_FILE = STATE_DIR / "langfuse_state.json"
 LOCK_FILE = STATE_DIR / "langfuse_state.lock"
@@ -1984,7 +2098,10 @@ def _start_backdated(langfuse: Langfuse, *, name: str, as_type: str,
             f"_create_observation_from_otel_span. This hook targets SDK 4.x; "
             f"pin with `pip install \"langfuse>=4.7,<5\"` or update the hook script."
         )
-    if not CAPTURE_CONTENT:
+    if _HASHED_TURN_ACTIVE:
+        name = hashed_observation_name(name, as_type)
+        obs_kwargs = hashed_observation_fields(obs_kwargs)
+    elif not CAPTURE_CONTENT:
         obs_kwargs = strip_observation_content(obs_kwargs)
     start_ns = to_otel_nanoseconds(start_time)
     if parent_otel_span is not None:
@@ -2076,6 +2193,9 @@ def get_trace_tags(
     subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[str]:
     tags = ["claude-code"]
+    if _HASHED_TURN_ACTIVE:
+        # Skill names can name the project; operator tags are set by the host owner.
+        return tags + [HASHED_TAG] + [tag for tag in OPERATOR_TAGS if tag not in tags]
     if SKILL_TAGS:
         tags += collect_skill_tags(turn)
         tags += collect_subagent_skill_tags(turn, subagent_transcripts_by_tool_use_id)
@@ -2444,7 +2564,7 @@ def emit_single_tool_observation(
             metadata=tool_metadata,
             **get_status_kwargs(tool_result.status),
         )
-        if CAPTURE_CONTENT:
+        if content_capture_on():
             tool_span.update(output=tool_output)
 
     subagent_end_timestamp = None
@@ -2969,7 +3089,7 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
     if span_name is None:
         # The description is model-written text, so it stays out of the name
         # when content capture is off; agent_type still identifies the agent.
-        has_description = CAPTURE_CONTENT and isinstance(description, str) and description
+        has_description = content_capture_on() and isinstance(description, str) and description
         span_name = f"Subagent: {description}" if has_description else "Subagent"
     subagent_metadata: Dict[str, Any] = {
         "agent_type": subagent.get("agent_type"),
@@ -3011,7 +3131,7 @@ def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
         if latest_turn_timestamp is not None:
             previous_start_timestamp = latest_turn_timestamp
 
-    if CAPTURE_CONTENT:
+    if content_capture_on():
         subagent_span.update(output={"role": "assistant", "content": subagent_output_text})
     subagent_span.end(
         end_time=to_otel_nanoseconds(
@@ -3135,6 +3255,8 @@ def build_trace_metadata(
                 repo_name = get_repo_name(value)
                 if repo_name:
                     trace_metadata["repo"] = repo_name
+    if _HASHED_TURN_ACTIVE:
+        trace_metadata["project_hash"] = get_project_hash(turn.user_msg.get("cwd"))
     return trace_metadata
 
 def is_valid_span_id_hex(span_id: Any) -> bool:
@@ -3284,6 +3406,28 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
     a turn whose root fields can provably still change (see
     turn_has_unresolved_async_activity).
     """
+    global _HASHED_TURN_ACTIVE
+    _HASHED_TURN_ACTIVE = is_hashed_cwd(turn.user_msg.get("cwd"))
+    try:
+        return _emit_turn(
+            langfuse, session_id, turn_num, turn, transcript_path, user_id,
+            subagent_transcripts_by_tool_use_id, progress, close, trace_seed,
+            parent_context, workflow_agent_transcripts_by_run_id, history_prefix,
+        )
+    finally:
+        _HASHED_TURN_ACTIVE = False
+
+
+def _emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
+               turn: Turn, transcript_path: Path,
+               user_id: Optional[str],
+               subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]],
+               progress: Optional[Dict[str, Any]],
+               close: bool,
+               trace_seed: Optional[str],
+               parent_context: Optional[Tuple[str, str]],
+               workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId],
+               history_prefix: Optional[List[Dict[str, Any]]]) -> Dict[str, Any]:
     progress = dict(progress or {})
     cursor = EmissionCursor(
         emitted=set(k for k in (progress.get("emitted_keys") or []) if isinstance(k, str)),
@@ -3335,7 +3479,7 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
         if trace_span is not None:
             # The root exports exactly once: end time and output are the
             # values known now, and stay — exported fields are immutable.
-            if CAPTURE_CONTENT:
+            if content_capture_on():
                 trace_span.update(output=build_turn_output_payload(turn))
             trace_span.end(
                 end_time=to_otel_nanoseconds(get_root_span_end_time(turn, obs_end_ts))

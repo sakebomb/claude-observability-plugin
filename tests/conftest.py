@@ -24,6 +24,9 @@ os.environ.pop("CC_LANGFUSE_STATE_DIR", None)
 os.environ.pop("CLAUDE_PLUGIN_OPTION_CC_LANGFUSE_STATE_DIR", None)
 os.environ.pop("CC_LANGFUSE_CAPTURE_IMAGES", None)
 os.environ.pop("CC_LANGFUSE_CAPTURE_CONTENT", None)
+for _name in ("CC_LANGFUSE_ATTRIBUTION", "CC_LANGFUSE_HASHED_PATHS", "CC_LANGFUSE_HASH_SALT"):
+    os.environ.pop(_name, None)
+    os.environ.pop(f"CLAUDE_PLUGIN_OPTION_{_name}", None)
 os.environ.pop("CLAUDE_PLUGIN_OPTION_CC_LANGFUSE_CAPTURE_CONTENT", None)
 os.environ.pop("CLAUDE_PLUGIN_OPTION_CC_LANGFUSE_CAPTURE_IMAGES", None)
 
