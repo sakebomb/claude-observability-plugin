@@ -62,8 +62,16 @@ def parse_hashed_paths(raw: str) -> List[str]:
 
 # hashed: export token usage, model and a salted project hash only. No path,
 # branch, repository, tool, skill or agent name, and no content.
-ATTRIBUTION = parse_attribution(_opt("CC_LANGFUSE_ATTRIBUTION"))
+def resolve_attribution(raw: str, hashed_paths: List[str]) -> str:
+    """The mode for this process. A listed path that cannot match anything
+    (an unset variable left in it, or a relative path) hashes everything:
+    the entry was meant to keep some directory in, and it no longer does."""
+    if any("$" in path or not os.path.isabs(path) for path in hashed_paths):
+        return "hashed"
+    return parse_attribution(raw)
+
 HASHED_PATHS = parse_hashed_paths(_opt("CC_LANGFUSE_HASHED_PATHS"))
+ATTRIBUTION = resolve_attribution(_opt("CC_LANGFUSE_ATTRIBUTION"), HASHED_PATHS)
 HASH_SALT = _opt("CC_LANGFUSE_HASH_SALT")
 OPERATOR_TAGS_VAR = "CC_LANGFUSE_TRACE_TAGS"
 try:
@@ -187,10 +195,14 @@ HASHED_METADATA_KEYS = frozenset({
 HASHED_GENERATION_NAMES = frozenset({"LLM Call", "Subagent LLM Call"})
 HASHED_TAG = "attribution:hashed"
 
-def _comparable_path(path: str) -> str:
-    """Resolve symlinks, and fold case where the filesystem usually ignores it."""
-    resolved = os.path.realpath(path)
-    return resolved.lower() if sys.platform in ("darwin", "win32") else resolved
+def _comparable_paths(path: str) -> List[str]:
+    """The path as written and with symlinks resolved, case folded where the
+    filesystem usually ignores it. Both forms count: a link into a listed
+    directory and a link out of one each belong to it."""
+    forms = {os.path.normpath(path), os.path.realpath(path)}
+    if sys.platform in ("darwin", "win32"):
+        forms = {form.lower() for form in forms}
+    return sorted(forms)
 
 def _is_under(path: str, parent: str) -> bool:
     return path == parent or path.startswith(parent.rstrip(os.sep) + os.sep)
@@ -213,19 +225,72 @@ def is_hashed_cwd(cwd: Any) -> bool:
     repo_root = get_repo_root(cwd)
     if repo_root is not None:
         locations.append(str(repo_root))
-    listed = [_comparable_path(path) for path in HASHED_PATHS]
-    return any(_is_under(_comparable_path(location), parent) for location in locations for parent in listed)
+    listed = [form for path in HASHED_PATHS for form in _comparable_paths(path)]
+    return any(
+        _is_under(form, parent)
+        for location in locations for form in _comparable_paths(location) for parent in listed
+    )
 
-def is_hashed_turn(turn: Any) -> bool:
-    """Hashed when any row of the turn was in a hashed directory.
+_TRANSCRIPT_CWDS_CACHE: Dict[str, frozenset] = {}
 
-    A turn can start elsewhere and move into a listed directory; its later
-    tool calls then belong to that directory.
+def _row_cwds(rows: Any) -> set:
+    return {
+        row.get("cwd") for row in rows
+        if isinstance(row, dict) and isinstance(row.get("cwd"), str) and row.get("cwd")
+    }
+
+def _transcript_cwds(path: Any) -> frozenset:
+    """Working directories named in an agent transcript; unreadable lines are skipped."""
+    key = str(path)
+    cached = _TRANSCRIPT_CWDS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rows: List[Any] = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    found = frozenset(_row_cwds(rows))
+    _TRANSCRIPT_CWDS_CACHE[key] = found
+    return found
+
+def is_hashed_turn(turn: Any,
+                   subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
+                   workflow_agent_transcripts_by_run_id: Any = None) -> bool:
+    """Hashed when any row of the turn, or of an agent of this session, was in
+    a hashed directory.
+
+    A turn can start elsewhere and move into a listed directory, and an agent
+    can work in one while its parent stays put. Agents are checked for the
+    whole session, which hashes more turns than strictly needed, never fewer.
     """
-    rows = [turn.user_msg, *turn.assistant_msgs, *turn.rows]
-    cwds = {row.get("cwd") for row in rows if isinstance(row, dict) and isinstance(row.get("cwd"), str) and row.get("cwd")}
+    if ATTRIBUTION != "full":
+        return True
+    if not HASHED_PATHS:
+        return False
+    cwds = _row_cwds([turn.user_msg, *turn.assistant_msgs, *turn.rows])
     if not cwds:
-        return is_hashed_cwd(None)
+        return True
+    agent_paths = [
+        agent.get("path") for agent in (subagent_transcripts_by_tool_use_id or {}).values()
+        if isinstance(agent, dict)
+    ]
+    # The workflow lookup reads one run on demand; every run counts here, so
+    # its directory is listed directly.
+    workflows_dir = getattr(workflow_agent_transcripts_by_run_id, "_workflows_dir", None)
+    if workflows_dir is not None:
+        try:
+            agent_paths.extend(sorted(Path(workflows_dir).rglob("*.jsonl")))
+        except OSError:
+            return True
+    for agent_path in agent_paths:
+        if agent_path is not None:
+            cwds |= _transcript_cwds(agent_path)
     return any(is_hashed_cwd(cwd) for cwd in cwds)
 
 def get_hash_salt() -> str:
@@ -3445,7 +3510,9 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
     turn_has_unresolved_async_activity).
     """
     global _HASHED_TURN_ACTIVE
-    _HASHED_TURN_ACTIVE = is_hashed_turn(turn)
+    _HASHED_TURN_ACTIVE = is_hashed_turn(
+        turn, subagent_transcripts_by_tool_use_id, workflow_agent_transcripts_by_run_id
+    )
     try:
         return _emit_turn(
             langfuse, session_id, turn_num, turn, transcript_path, user_id,

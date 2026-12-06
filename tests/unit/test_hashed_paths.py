@@ -127,3 +127,39 @@ def test_relative_worktree_pointer_resolves_to_the_main_repository(hook_module, 
     (worktree / ".git").write_text("gitdir: ../../.git/worktrees/wt\n", encoding="utf-8")
 
     assert hook_module.get_repo_name(str(worktree)) == "widget"
+
+
+def test_symlink_inside_a_listed_directory_that_points_out_is_hashed(work, hook_module, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (work / "out").symlink_to(elsewhere)
+
+    assert hook_module.is_hashed_cwd(str(work / "out")) is True
+
+
+def test_turn_is_hashed_when_a_subagent_worked_in_a_listed_directory(work, hook_module, tmp_path):
+    outside = tmp_path / "personal"
+    outside.mkdir()
+    agent_file = tmp_path / "agent-a.jsonl"
+    agent_file.write_text('{"type": "user", "cwd": "%s"}\n{bad json\n' % work, encoding="utf-8")
+    other_file = tmp_path / "agent-b.jsonl"
+    other_file.write_text('{"type": "user", "cwd": "%s"}\n' % outside, encoding="utf-8")
+    turn = _turn(hook_module, str(outside))
+
+    assert hook_module.is_hashed_turn(turn, {"tool-1": {"path": agent_file}}) is True
+    workflows = hook_module.WorkflowAgentTranscriptsByRunId(tmp_path / "session.jsonl")
+    run_dir = tmp_path / "session" / "subagents" / "workflows" / "wf_1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "agent-r1.jsonl").write_text(agent_file.read_text(encoding="utf-8"), encoding="utf-8")
+    assert hook_module.is_hashed_turn(turn, None, workflows) is True
+    assert hook_module.is_hashed_turn(turn, {"tool-2": {"path": other_file}}) is False
+
+
+@pytest.mark.parametrize("listed", ["$UNSET_WORK_ROOT_VARIABLE/work", "relative/work"])
+def test_unusable_listed_path_hashes_everything(hook_module, monkeypatch, listed):
+    monkeypatch.delenv("UNSET_WORK_ROOT_VARIABLE", raising=False)
+    paths = hook_module.parse_hashed_paths(listed)
+
+    assert hook_module.resolve_attribution("full", paths) == "hashed"
+    assert hook_module.resolve_attribution("full", ["/abs/work"]) == "full"
+    assert hook_module.resolve_attribution("", []) == "full"
