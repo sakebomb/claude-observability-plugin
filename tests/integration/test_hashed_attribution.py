@@ -65,6 +65,15 @@ def _emit(hook_module, fake_langfuse, transcript: Path, name: str) -> None:
     assert fake_langfuse.observations, "the fixture emitted nothing, so the test proves nothing"
 
 
+def _exported_agent_types(fake_langfuse) -> set[str]:
+    """Agent types are exported on purpose, and also appear in the Agent tool's input."""
+    types = set()
+    for observation in fake_langfuse.observations:
+        metadata = observation.kwargs.get("metadata") or {}
+        types.update(str(metadata[key]) for key in ("agent_type", "subagent_type") if metadata.get(key))
+    return types
+
+
 def _exported(fake_langfuse) -> str:
     return json.dumps(
         [{"name": o.name, "output": o.output, "kwargs": o.kwargs} for o in fake_langfuse.observations],
@@ -92,6 +101,7 @@ def test_hashed_export_holds_no_path_branch_name_or_text(
         # A tool called "Workflow" must not match the fixed name "Workflow agent".
         exported = exported.replace(json.dumps(fixed_name), '""')
     candidates = _identifying_strings(_all_rows(transcript, read_fixture_jsonl)) - ALLOWED_NAMES
+    candidates -= _exported_agent_types(fake_langfuse)
     leaked = sorted(text for text in candidates if json.dumps(text, ensure_ascii=False)[1:-1] in exported)
     assert leaked == []
     for observation in fake_langfuse.observations:
@@ -109,6 +119,21 @@ def test_hashed_export_keeps_usage_model_and_the_subagent_split(
     assert all(o.kwargs.get("model") for o in generations)
     assert sum(o.kwargs["usage_details"]["output"] for o in generations if o.kwargs.get("usage_details")) > 0
     assert any(o.name == "Workflow agent" for o in fake_langfuse.observations)
+
+
+def test_hashed_export_keeps_the_agent_type_and_drops_the_description(
+    hashed, hook_module, fake_langfuse, fixture_transcript_path, isolated_hook_state
+):
+    _emit(hook_module, fake_langfuse, fixture_transcript_path("nested_subagents"), "nested")
+
+    subagents = [o for o in fake_langfuse.observations if o.name == "Subagent"]
+    assert subagents
+    assert all(o.kwargs["metadata"].get("agent_type") for o in subagents)
+    assert all("description" not in o.kwargs["metadata"] for o in subagents)
+    launching_tools = [o for o in fake_langfuse.observations
+                       if o.name == "Tool" and o.kwargs["metadata"].get("subagent_type")]
+    assert launching_tools, "the tool span that launched an agent names the agent type"
+    assert all("subagent_description" not in o.kwargs["metadata"] for o in launching_tools)
 
 
 def test_hashed_trace_carries_a_stable_salted_project_hash(

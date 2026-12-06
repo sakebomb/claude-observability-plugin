@@ -60,8 +60,8 @@ def parse_hashed_paths(raw: str) -> List[str]:
             paths.append(os.path.normpath(os.path.expanduser(os.path.expandvars(part))))
     return paths
 
-# hashed: export token usage, model and a salted project hash only. No path,
-# branch, repository, tool, skill or agent name, and no content.
+# hashed: export token usage, model, agent type and a salted project hash only.
+# No path, branch, repository, tool, skill or workflow name, and no content.
 def resolve_attribution(raw: str, hashed_paths: List[str]) -> str:
     """The mode for this process. A listed path that cannot match anything
     (an unset variable left in it, or a relative path) hashes everything:
@@ -191,6 +191,9 @@ HASHED_OBSERVATION_FIELDS = frozenset({"model", "usage_details", "cost_details",
 HASHED_METADATA_KEYS = frozenset({
     "source", "session_id", "turn_number", "assistant_message_count", "assistant_index",
     "tool_count", "speed", "project_hash", "parent_trace_id", "parent_span_id",
+    # The kind of agent (for example code-reviewer) is kept: it says where
+    # subagent usage goes, and it is a role name, not a project name.
+    "agent_type", "subagent_type",
 })
 HASHED_GENERATION_NAMES = frozenset({"LLM Call", "Subagent LLM Call"})
 HASHED_TAG = "attribution:hashed"

@@ -64,7 +64,7 @@
     "CC_LANGFUSE_ATTRIBUTION": {
       "type": "string",
       "title": "Attribution",
-      "description": "full (default) sends the working directory, repository and branch. hashed sends token usage, model and a salted project hash only: no path, branch, repository, tool, skill or agent name, and no content.",
+      "description": "full (default) sends the working directory, repository and branch. hashed sends token usage, model, agent type and a salted project hash only: no path, branch, repository, tool, skill or workflow name, and no content.",
       "default": "full"
     },
     "CC_LANGFUSE_HASHED_PATHS": {
